@@ -11,7 +11,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.mi
 // Version affichée dans la barre du haut — à changer à chaque livraison pour
 // pouvoir vérifier en un coup d'œil que le déploiement a bien été pris en
 // compte (cache navigateur, build Vercel en échec...).
-const APP_VERSION = '21.62 · restitution des locaux structurée'
+const APP_VERSION = '21.63 · coche Vérifié sur les fiches'
 
 const supabase = createClient(
   import.meta.env.VITE_SUPABASE_URL,
@@ -880,7 +880,7 @@ function buildExcelColumnGroups() {
   // les met simplement bout à bout. Ce découpage sert aussi de base au
   // sélecteur de colonnes à l'export (chaque groupe = une section cochable).
   return [
-    { label: 'Identification', cols: ['ID', 'Bail lié (ID)', 'Type', 'Actif / Immeuble', 'Adresse', 'Ville', 'Preneur', 'Bailleur'] },
+    { label: 'Identification', cols: ['ID', 'Bail lié (ID)', 'Type', 'Actif / Immeuble', 'Adresse', 'Ville', 'Preneur', 'Bailleur', 'Vérifié'] },
     { label: 'Contrat et durée', cols: ['Type de bail', 'Duree totale', 'Duree ferme'] },
     { label: 'Dates clés', cols: ['Date effet', 'Date signature', 'Date fin', 'Date conge limite', 'Preavis', 'Date limite travaux preneur'] },
     { label: 'Break options', cols: [...breakCols, 'Conditions break'] },
@@ -1218,6 +1218,7 @@ function buildExcelRow(item, bailParentName, bailParentData, parentRow = null) {
     v(d.ville),
     v(raw.preneur_substitution || shortPartyName(d.preneur  || raw.bail_reference?.preneur)),
     v(shortPartyName(d.bailleur || raw.bail_reference?.bailleur)),
+    texteVerifie(raw._verifie),
     v(d.type_bail), dureeAff('duree_totale'), dureeAff('duree_ferme'),
     // Date effet / signature : pour avenant, utiliser les dates propres à l'avenant.
     // Si date_effet est vide mais définie par un événement futur (date_effet_condition),
@@ -1820,6 +1821,8 @@ const COLONNES_EVEN = [
   // ce que les colonnes date / montant ne peuvent pas dire (montant calculé,
   // indexation ou somme en sus, suppression par avenant, origine d'une date)
   'Commentaire',
+  // fiche relue et cochée « Vérifié » dans Lease Reader (date, auteur)
+  'Vérifié',
   'ID Lease Reader', 'Lien fiche Lease Reader',
 ]
 // Lien direct vers la fiche d'un document dans Lease Reader
@@ -2005,6 +2008,7 @@ function exportEvenToExcel(tree) {
       maitresOuvrage,
       dateRefac, montantRefac,
       commentaire,
+      texteVerifie(item.data?._verifie),
       String(item.id || '').slice(0, 8),
       lienFiche(item.id),
     ]
@@ -2037,7 +2041,7 @@ function exportEvenToExcel(tree) {
     const ref = XLSX.utils.encode_cell({ r: i + 1, c: colLien })
     if (ws[ref] && l[colLien]) ws[ref].l = { Target: l[colLien], Tooltip: 'Ouvrir la fiche dans Lease Reader' }
   })
-  const largeurs = { 0: 24.5, 1: 25.4, 8: 16, 9: 18, 10: 12, 16: 16, 17: 38.4, 18: 30.4, 19: 36.5, 20: 42.2, 21: 16, 22: 28, 23: 32, 24: 70, 25: 14, 26: 60 }
+  const largeurs = { 0: 24.5, 1: 25.4, 8: 16, 9: 18, 10: 12, 16: 16, 17: 38.4, 18: 30.4, 19: 36.5, 20: 42.2, 21: 16, 22: 28, 23: 32, 24: 70, 25: 36, 26: 14, 27: 60 }
   ws['!cols'] = COLONNES_EVEN.map((h, i) => ({ wch: largeurs[i] || Math.min(30, Math.max(12, h.length + 2)) }))
   const wb = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(wb, ws, 'Feuil1')
@@ -3175,6 +3179,25 @@ function stampExtractionDate(extracted) {
   return { ...extracted, _extracted_at: new Date().toISOString() }
 }
 
+// COCHE « VÉRIFIÉ » d'une fiche (bail ou avenant) — data._verifie = { le, par }.
+// Une réextraction remplace les données : la fiche redevient « non vérifiée »
+// (les nouvelles données n'ont pas été relues).
+function texteVerifie(v) {
+  if (!v || !v.le) return ''
+  const dt = new Date(v.le)
+  const jour = isNaN(dt.getTime()) ? '' : dt.toLocaleDateString('fr-FR')
+  return `Oui${jour ? ` — le ${jour}` : ''}${v.par ? ` par ${nomDepuisEmail(v.par)}` : ''}`
+}
+// « c.berthet@stoureiffel.com » → « C. Berthet » (l'e-mail complet reste en base)
+function nomDepuisEmail(email) {
+  const loc = String(email || '').split('@')[0]
+  if (!loc) return ''
+  const cap = x => x ? x.charAt(0).toUpperCase() + x.slice(1).toLowerCase() : ''
+  const parts = loc.split(/[._-]+/).filter(Boolean)
+  if (parts.length < 2) return cap(loc)
+  return parts.map(p => p.length === 1 ? cap(p) + '.' : p.split(/(?=-)/).map(cap).join('')).join(' ')
+}
+
 function sanitizeExtracted(data) {
   if (!data || typeof data !== 'object') return data
   const d = { ...data }
@@ -3507,7 +3530,7 @@ async function callClaudeChat(messages, timeoutMs = 60000) {
 // pour ne plus dépendre d'une liste tenue à jour à la main à chaque nouveau
 // champ ajouté au prompt d'extraction (cause du manque sur
 // participations_travaux, repéré en test).
-const PORTFOLIO_CHAT_EXCLUDED_KEYS = new Set(['_sources', '_pages', 'preneur_substitution', '_qc_dismissed', '_archived', '_avant_saisie_effet', '_valeurs_en_vigueur'])
+const PORTFOLIO_CHAT_EXCLUDED_KEYS = new Set(['_sources', '_pages', 'preneur_substitution', '_qc_dismissed', '_archived', '_avant_saisie_effet', '_valeurs_en_vigueur', '_verifie'])
 function stripInternalFields(obj) {
   const out = {}
   Object.keys(obj || {}).forEach(k => {
@@ -7316,6 +7339,28 @@ function EtatLocatifModal({ building, bails, onClose }) {
   )
 }
 
+// Coche « Vérifié » en tête de fiche — enregistrée en base (data._verifie)
+function VerifieToggle({ item, onToggle }) {
+  const [saving, setSaving] = useState(false)
+  if (!item || item.data?.extraction_error) return null
+  const v = item.data?._verifie
+  return (
+    <label
+      title={v ? 'Décocher si la fiche doit être revue' : 'Cocher une fois la fiche relue et corrigée — une réextraction la remet à « non vérifiée »'}
+      style={{
+        marginTop: '8px', display: 'inline-flex', alignItems: 'center', gap: '7px', width: 'fit-content',
+        fontSize: '12px', fontWeight: 600, padding: '4px 10px', borderRadius: '999px', cursor: saving ? 'wait' : 'pointer',
+        background: v ? 'var(--success-bg)' : 'var(--surface2)', color: v ? 'var(--success)' : 'var(--text2)',
+        border: `1px solid ${v ? 'var(--success)' : 'var(--border2)'}`, userSelect: 'none',
+      }}>
+      <input type="checkbox" checked={!!v} disabled={saving}
+        onChange={async () => { setSaving(true); await onToggle?.(item); setSaving(false) }}
+        style={{ margin: 0, cursor: 'inherit', accentColor: 'var(--success)' }} />
+      {v ? `Vérifié${texteVerifie(v).replace(/^Oui/, '')}` : 'Vérifié'}
+    </label>
+  )
+}
+
 function ResultsView({ item, parentBailData, parentRow = null, onOpenItem = null, onSaveManualDateEffet, onSaveManualDateEffetAvenant, onSaveManualSurface, onSaveManualParking, onSaveManualDureeFerme, onSaveManualPreneurSub, exitsRecalc }) {
   const isAv = item.document_type === 'avenant'
   let d = isAv ? (item.data?.champs_modifies || {}) : (item.data || {})
@@ -9249,7 +9294,7 @@ const EXCEL_COL_SELECTION_KEY = 'leaseReader.excelColumnSelection'
 // Colonnes toujours incluses, non décochables : tout le groupe Identification
 // — sans elles, une ligne exportée ne permet plus de savoir à quel bail/
 // avenant elle correspond.
-const MANDATORY_EXCEL_COLS = ['ID', 'Bail lié (ID)', 'Type', 'Actif / Immeuble', 'Adresse', 'Ville', 'Preneur', 'Bailleur']
+const MANDATORY_EXCEL_COLS = ['ID', 'Bail lié (ID)', 'Type', 'Actif / Immeuble', 'Adresse', 'Ville', 'Preneur', 'Bailleur', 'Vérifié']
 
 // ─── Sélecteur de "Bail lié" avec recherche, pour la file d'import ──────────
 // Même principe que ActifPicker (popup en portail ancré sur le bouton), pour
@@ -12391,6 +12436,14 @@ function Dashboard({ tree, totalCounts, onSelect, onDelete, onArchive, onClear, 
                     title={!isAv && d.type_bail ? d.type_bail : undefined}>
                     {isAv ? 'Avenant' : (regimeBail(d) === 'Domaine public' ? 'Dom. public' : regimeBail(d))}
                   </span>
+                  {row.data?._verifie && (
+                    <span title={`Fiche vérifiée — ${texteVerifie(row.data._verifie)}`} style={{
+                      fontSize: '10px', fontWeight: 700, padding: '1px 6px', borderRadius: '4px', whiteSpace: 'nowrap', cursor: 'help',
+                      background: 'var(--success-bg)', color: 'var(--success)', border: '1px solid var(--success)',
+                    }}>
+                      ✓ Vérifié
+                    </span>
+                  )}
                   {!isAv && (() => {
                     const r = riskMap.get(row.id)
                     if (!isAtRisk(r, 24)) return null
@@ -13808,6 +13861,22 @@ DATE D'EFFET CONNUE : ${dateEffetStr} (saisie par l'utilisateur — le document 
     return true
   }
 
+  // Coche « Vérifié » d'une fiche (bail ou avenant) : date et auteur en base
+  // (data._verifie), repris dans les exports Excel. Relit la donnée en base
+  // avant d'écrire pour ne pas écraser une modification faite entre-temps.
+  async function handleToggleVerifie(row) {
+    const { data: fresh } = await supabase.from('extractions').select('data').eq('id', row.id).maybeSingle()
+    const base = fresh?.data || row.data || {}
+    const newData = { ...base, _verifie: base._verifie ? null : { le: new Date().toISOString(), par: session?.user?.email || null } }
+    const { error } = await supabase.from('extractions').update({ data: newData }).eq('id', row.id)
+    if (error) { console.error('Mise à jour de la coche Vérifié échouée', error); return false }
+    setHistory(prev => prev.map(b => b.id === row.id
+      ? { ...b, data: newData }
+      : { ...b, avenants: (b.avenants || []).map(a => a.id === row.id ? { ...a, data: newData } : a) }))
+    if (activeItem?.id === row.id) setActiveItem(prev => ({ ...prev, data: newData }))
+    return true
+  }
+
   async function handleDeleteItem(item, e) {
     e.stopPropagation()
     // Si bail : supprimer aussi les avenants liés en base
@@ -14184,6 +14253,7 @@ DATE D'EFFET CONNUE : ${dateEffetStr} (saisie par l'utilisateur — le document 
                   🔗 Avenant aussi rattaché à « {sharedBail.data?.immeuble || sharedBail.data?.preneur || sharedBail.file_name} »
                 </div>
               )}
+              <VerifieToggle item={activeItem} onToggle={handleToggleVerifie} />
               <div className="result-actions">
                 <button className="btn back" onClick={() => { setActiveItem(null); setReturnToBuilding(null); navigate('/') }}>← Retour au dashboard</button>
                 {returnToBuilding && (
