@@ -11,7 +11,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.mi
 // Version affichée dans la barre du haut — à changer à chaque livraison pour
 // pouvoir vérifier en un coup d'œil que le déploiement a bien été pris en
 // compte (cache navigateur, build Vercel en échec...).
-const APP_VERSION = '21.64 · appels IA authentifiés'
+const APP_VERSION = '21.65 · Assistant : champs utiles seulement'
 
 const supabase = createClient(
   import.meta.env.VITE_SUPABASE_URL,
@@ -3623,6 +3623,40 @@ function findRelevantBails(fullSummary, question) {
     return { b, score }
   }).filter(x => x.score >= 3).sort((a, b) => b.score - a.score)
   return scored.map(x => x.b)
+}
+
+// Budget du contexte de l'Assistant : l'API plafonne à 1 M tokens ; on vise
+// 1,6 M caractères (environ 550 k tokens de JSON en français) pour garder de
+// la marge. Le texte n'est raccourci que si le budget est dépassé.
+const PORTFOLIO_CHAT_BUDGET_CHARS = 1600000
+const PORTFOLIO_CHAT_BASE_KEYS = ['immeuble', 'actif', 'preneur', 'date_effet', 'date_fin', 'nb_avenants']
+function fitPortfolioToBudget(rows) {
+  for (const maxLen of [Infinity, 1500, 800, 400, 200, 100, 50]) {
+    const out = maxLen === Infinity ? rows : rows.map(r => truncateDeep(r, maxLen))
+    if (JSON.stringify(out).length <= PORTFOLIO_CHAT_BUDGET_CHARS) return out
+  }
+  return rows.map(r => truncateDeep(r, 30))
+}
+// Appel court : quels champs de l'extraction faut-il pour répondre à CETTE
+// question ? Renvoie une liste de clés, ou null (repli : tous les champs).
+async function selectPortfolioFields(question, cles) {
+  const prompt = `Tu prepares la reponse a une question posee sur un portefeuille de baux commerciaux francais. Chaque bail est un objet JSON dont les champs disponibles sont :
+${cles.join(', ')}
+
+Les champs ${PORTFOLIO_CHAT_BASE_KEYS.join(', ')} sont toujours transmis.
+
+Question : ${question}
+
+Renvoie UNIQUEMENT un tableau JSON des noms de champs (parmi la liste) necessaires pour repondre, sans commentaire. Pense aux champs voisins (ex. remise en etat : remise_en_etat, restitution_etat, restitution_detail, restitution_conditions_specifiques, charges_vetuste ; loyer : loyer_signature, loyer_actuel, indexation, franchise_periodes...). Ajoute "avenants" si la reponse peut dependre d'une modification par avenant. En cas de doute, inclus le champ.`
+  try {
+    const txt = await callClaudeChat([{ role: 'user', content: prompt }], 30000)
+    const m = String(txt).match(/\[[\s\S]*\]/)
+    const arr = m ? JSON.parse(m[0]) : null
+    const champs = Array.isArray(arr) ? arr.filter(k => cles.includes(k)) : []
+    return champs.length ? champs : null
+  } catch (_) {
+    return null
+  }
 }
 
 const PORTFOLIO_CHAT_SYSTEM_PROMPT = `Tu es l'assistant interne de Lease Reader, un outil d'extraction et de suivi de baux commerciaux pour Société de la Tour Eiffel (STE), une foncière cotée. Tu réponds en français, de façon directe et concrète, à des questions sur le portefeuille de baux ci-dessous (fourni en JSON dans le premier message).
@@ -9889,13 +9923,28 @@ function PortfolioChatModal({ history, onClose, onSelect }) {
       // cibler des baux différents, ou l'une être ciblée et l'autre large.
       const relevant = findRelevantBails(portfolioSummary, q)
       const useNarrow = relevant.length >= 1 && relevant.length <= 5
-      const dataForContext = (useNarrow
-        ? relevant.map(r => portfolioSummaryFull.find(f => f._rowId === r._rowId) || r)
-        : portfolioSummary
-      ).map(({ _rowId, ...rest }) => rest)
-      const contextLabel = useNarrow
-        ? `BAIL(X) IDENTIFIE(S) COMME PERTINENT(S) POUR CETTE QUESTION (${dataForContext.length}) — si aucun ne correspond vraiment à la question posee, dis-le plutot que de repondre a cote`
-        : `PORTEFEUILLE COMPLET (${dataForContext.length} baux)`
+      let dataForContext, contextLabel
+      if (useNarrow) {
+        dataForContext = fitPortfolioToBudget(relevant
+          .map(r => portfolioSummaryFull.find(f => f._rowId === r._rowId) || r)
+          .map(({ _rowId, ...rest }) => rest))
+        contextLabel = `BAIL(X) IDENTIFIE(S) COMME PERTINENT(S) POUR CETTE QUESTION (${dataForContext.length}) — si aucun ne correspond vraiment à la question posee, dis-le plutot que de repondre a cote`
+      } else {
+        // Question large : l'IA choisit d'abord les champs utiles (appel court),
+        // puis on envoie ces champs EN ENTIER pour tous les baux, au lieu de
+        // tout le schéma tronqué à 150 caractères (trop gros au-delà de ~350
+        // baux, et les clauses tronquées faussaient les réponses).
+        const cles = [...new Set(portfolioSummaryFull.flatMap(r => Object.keys(r)))]
+          .filter(k => k !== '_rowId' && !PORTFOLIO_CHAT_BASE_KEYS.includes(k))
+        const champs = await selectPortfolioFields(q, cles)
+        const lignes = portfolioSummaryFull.map(({ _rowId, ...rest }) => champs
+          ? Object.fromEntries(Object.entries(rest).filter(([k]) => PORTFOLIO_CHAT_BASE_KEYS.includes(k) || champs.includes(k)))
+          : rest)
+        dataForContext = fitPortfolioToBudget(lignes)
+        contextLabel = champs
+          ? `PORTEFEUILLE COMPLET (${dataForContext.length} baux) — seuls les champs utiles a cette question sont transmis : ${[...PORTFOLIO_CHAT_BASE_KEYS, ...champs].join(', ')}. Si un champ necessaire manque, dis-le.`
+          : `PORTEFEUILLE COMPLET (${dataForContext.length} baux)`
+      }
       const contextText = `${PORTFOLIO_CHAT_SYSTEM_PROMPT}\n\n${contextLabel} :\n${JSON.stringify(dataForContext)}`
 
       // Le contexte (instructions + baux pertinents À CETTE QUESTION) est
@@ -9911,7 +9960,9 @@ function PortfolioChatModal({ history, onClose, onSelect }) {
       ] }
       const apiMessages = [...apiHistoryRef.current, thisTurn]
       const reply = await callClaudeChat(apiMessages)
-      apiHistoryRef.current = [...apiMessages, { role: 'assistant', content: reply }]
+      // On ne garde que la question (pas le contexte) des tours passés : sinon
+      // chaque nouvelle question renvoyait tous les contextes précédents.
+      apiHistoryRef.current = [...apiHistoryRef.current, { role: 'user', content: `QUESTION DE L'UTILISATEUR :\n${q}` }, { role: 'assistant', content: reply }]
       setMessages(prev => [...prev, { role: 'assistant', content: reply }])
     } catch (e) {
       setError(e.message || 'Erreur lors de la requête')
@@ -9934,7 +9985,7 @@ function PortfolioChatModal({ history, onClose, onSelect }) {
           <div>
             <div className="modal-title">Assistant</div>
             <div style={{ fontSize: '11.5px', color: 'var(--text3)', marginTop: '2px' }}>
-              MVP — répond à partir des {portfolioSummary.length} baux chargés (hors archivés). Vérifiez les chiffres importants sur la fiche du bail concerné. Chaque question a un coût API réel (le portefeuille entier est envoyé) — à utiliser avec discernement, pas en continu.
+              MVP — répond à partir des {portfolioSummary.length} baux chargés (hors archivés). Vérifiez les chiffres importants sur la fiche du bail concerné. Chaque question a un coût API réel (les champs utiles de tout le portefeuille sont envoyés) — à utiliser avec discernement, pas en continu.
             </div>
           </div>
           <button onClick={onClose} title="Fermer" style={{ background: 'none', border: 'none', fontSize: '20px', lineHeight: 1, cursor: 'pointer', color: 'var(--text2)', padding: '4px' }}>✕</button>
