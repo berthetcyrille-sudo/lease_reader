@@ -11,7 +11,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.mi
 // Version affichée dans la barre du haut — à changer à chaque livraison pour
 // pouvoir vérifier en un coup d'œil que le déploiement a bien été pris en
 // compte (cache navigateur, build Vercel en échec...).
-const APP_VERSION = '21.63 · coche Vérifié sur les fiches'
+const APP_VERSION = '21.64 · appels IA authentifiés'
 
 const supabase = createClient(
   import.meta.env.VITE_SUPABASE_URL,
@@ -3332,13 +3332,25 @@ function nomLecture(prompt) {
   if (/avenant/i.test(p.slice(0, 300))) return 'avenant'
   return 'principale'
 }
+// Appels IA : la fonction hyper-action (projet ste-mandats) n'accepte que les
+// utilisateurs connectés. On joint le jeton de session Supabase (rafraîchi
+// automatiquement par getSession s'il a expiré).
+async function hyperActionHeaders() {
+  const h = { 'Content-Type': 'application/json' }
+  try {
+    const { data } = await supabase.auth.getSession()
+    const token = data?.session?.access_token
+    if (token) h.Authorization = `Bearer ${token}`
+  } catch (_) {}
+  return h
+}
 async function callClaude(base64, mediaType, prompt, timeoutMs = 120000, { thinkingBudget = 0 } = {}) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const res = await fetch('https://vmtmwsbebzkwxfkdpqky.supabase.co/functions/v1/hyper-action', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: await hyperActionHeaders(),
       signal: controller.signal,
       body: JSON.stringify({
         model: 'claude-sonnet-5', max_tokens: thinkingBudget > 0 ? 32000 : 16000,
@@ -3468,7 +3480,7 @@ async function repairJsonViaClaude(brokenJson) {
   try {
     const res = await fetch('https://vmtmwsbebzkwxfkdpqky.supabase.co/functions/v1/hyper-action', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: await hyperActionHeaders(),
       signal: controller.signal,
       body: JSON.stringify({
         model: 'claude-sonnet-5', max_tokens: 16000,
@@ -3498,7 +3510,7 @@ async function callClaudeChat(messages, timeoutMs = 60000) {
   try {
     const res = await fetch('https://vmtmwsbebzkwxfkdpqky.supabase.co/functions/v1/hyper-action', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: await hyperActionHeaders(),
       signal: controller.signal,
       body: JSON.stringify({
         model: 'claude-sonnet-5', max_tokens: 2000,
